@@ -426,3 +426,30 @@ alter table public.certificates enable row level security;
 drop policy if exists "certificates_owner_all" on public.certificates;
 create policy "certificates_owner_all" on public.certificates
   for all using (auth.uid() = student_id) with check (auth.uid() = student_id);
+
+-- ---------------------------------------------------------------------------
+-- Indexing (see docs.txt §2.2.2 for the write-up this backs).
+--   * Unique index on profiles.email: defense-in-depth alongside the
+--     uniqueness auth.users already enforces — keeps the denormalized copy
+--     in `profiles` from silently drifting into a duplicate.
+--   * B-Tree indexes on every foreign key that doesn't already have one from
+--     a table's own CREATE block above, so JOINs and per-owner lookups
+--     (business's own simulations, a student's own certificates, etc.)
+--     don't fall back to sequential scans as row counts grow.
+--   * GIN indexes on the jsonb columns (career_test_results.riasec_scores,
+--     simulation_submissions.criteria, interview_templates.rounds) so
+--     containment/filter queries into those semi-structured fields stay fast
+--     without needing a rigid, migration-per-field schema.
+-- ---------------------------------------------------------------------------
+
+create unique index if not exists profiles_email_unique_idx on public.profiles (email);
+
+create index if not exists career_test_results_student_idx on public.career_test_results (student_id);
+create index if not exists simulations_business_idx on public.simulations (business_id);
+create index if not exists interview_templates_business_idx on public.interview_templates (business_id);
+create index if not exists referrals_referrer_idx on public.referrals (referrer_id);
+create index if not exists certificates_student_idx on public.certificates (student_id);
+
+create index if not exists career_test_results_riasec_scores_gin_idx on public.career_test_results using gin (riasec_scores);
+create index if not exists simulation_submissions_criteria_gin_idx on public.simulation_submissions using gin (criteria);
+create index if not exists interview_templates_rounds_gin_idx on public.interview_templates using gin (rounds);

@@ -1,0 +1,715 @@
+2.2. Thiết kế hệ thống
+
+2.2.1. Kiến trúc hệ thống (System Architecture)
+
+Kiến trúc hệ thống NAVIX được xây dựng theo mô hình Backend-as-a-Service kết
+hợp Serverless (BaaS + Serverless Functions), thay vì một Backend Server
+thường trực duy nhất xử lý toàn bộ nghiệp vụ. Cách tiếp cận này giúp giảm
+thời gian phát triển, tận dụng các cơ chế bảo mật/xác thực/lưu trữ đã được
+kiểm chứng sẵn có, đồng thời vẫn giữ được một lớp xử lý riêng (serverless
+functions) cho các nghiệp vụ cần logic tùy biến — cụ thể là chấm điểm AI.
+Hệ thống tự động mở rộng theo lưu lượng truy cập (scale-to-zero khi không có
+request) và không yêu cầu quản trị hạ tầng máy chủ.
+
+Các thành phần chính của kiến trúc hệ thống bao gồm:
+
+- Client: Ứng dụng Web dạng Single Page Application (SPA), phát triển bằng
+  ReactJS + TypeScript, build bằng Vite. Client vừa giao tiếp trực tiếp với
+  Supabase (cho các thao tác đọc/ghi dữ liệu thông thường), vừa gọi đến các
+  Serverless Function riêng cho nghiệp vụ chấm điểm AI.
+
+- Serverless Functions (Vercel, Node.js): Đóng vai trò lớp Backend mỏng, chỉ
+  xử lý những nghiệp vụ không thể/không nên thực hiện an toàn ở phía Client —
+  cụ thể là gọi mô hình AI để chấm bài mô phỏng, gợi ý STAR, đánh giá phỏng
+  vấn, và cá nhân hóa lộ trình. Mỗi request được xử lý bởi một function độc
+  lập, không có trạng thái (stateless), tự động scale theo lưu lượng.
+
+- Database (Supabase Postgres): Cơ sở dữ liệu quan hệ PostgreSQL được quản lý
+  bởi Supabase, lưu trữ toàn bộ dữ liệu nghiệp vụ: hồ sơ người dùng
+  (sinh viên/doanh nghiệp), kết quả trắc nghiệm RIASEC, CV, bài mô phỏng và
+  bài nộp, phiên phỏng vấn và câu trả lời, chương trình giới thiệu (Referral),
+  chứng chỉ. Bảo mật truy cập dữ liệu được thực thi ngay tại tầng cơ sở dữ
+  liệu bằng Row Level Security (RLS), không phụ thuộc hoàn toàn vào logic ứng
+  dụng phía trên.
+
+- Authentication (Supabase Auth): Quản lý toàn bộ vòng đời tài khoản — đăng
+  ký, đăng nhập, xác thực email bằng mã OTP, cấp và làm mới JWT (access
+  token). Không có hệ thống quản lý mật khẩu hay session riêng do NAVIX tự
+  xây dựng.
+
+- Cloud Storage (Supabase Storage): Lưu trữ các tệp tin như CV xuất PDF và
+  chứng chỉ hoàn thành hành trình.
+
+- External AI API (OpenAI): Được Serverless Function gọi đến để chấm điểm và
+  sinh phản hồi có chất lượng cao khi hệ thống được cấu hình API key.
+
+- Rule-based Local Scoring Engine: Một cơ chế chấm điểm và phản hồi dự phòng,
+  chạy hoàn toàn nội bộ trong Serverless Function (không gọi dịch vụ ngoài).
+  Đây là thành phần đặc thù của NAVIX, đảm bảo hệ thống luôn trả về kết quả
+  chấm điểm hợp lý ngay cả khi chưa cấu hình OpenAI API key hoặc khi lời gọi
+  AI thất bại/hết thời gian chờ — tránh phụ thuộc hoàn toàn (single point of
+  failure) vào một dịch vụ AI bên thứ ba.
+
+- Deployment Infrastructure (Vercel): Lưu trữ và vận hành đồng thời phần
+  Frontend (build tĩnh từ Vite) và các Serverless Function trên cùng một nền
+  tảng, tự động triển khai (CI/CD) mỗi khi có thay đổi được đẩy lên nhánh
+  chính trên GitHub.
+
+Kiến trúc trên giúp NAVIX rút ngắn thời gian đưa sản phẩm ra thị trường (nhờ
+không phải tự xây dựng lại các thành phần nền tảng như xác thực, cơ sở dữ
+liệu, lưu trữ file), đồng thời vẫn đảm bảo khả năng mở rộng, tính bảo mật ở
+tầng dữ liệu, và độ tin cậy của tính năng AI nhờ cơ chế dự phòng nội bộ.
+
+Sơ đồ kiến trúc hệ thống (Mermaid):
+
+```mermaid
+flowchart TB
+    UI["Client<br/>ReactJS + TypeScript (Vite SPA)<br/>Dashboard Sinh viên / Doanh nghiệp"]
+
+    subgraph Vercel["VERCEL"]
+        direction TB
+        Static["Frontend tĩnh<br/>(Vite build output)"]
+        F1["/api/navix-ai<br/>roadmap chat · STAR hint · interview feedback"]
+        F2["/api/score-simulation<br/>chấm bài mô phỏng"]
+        Shared["_lib/shared.js<br/>CORS · xác minh JWT · Supabase service client"]
+    end
+
+    subgraph AI["AI & SCORING"]
+        direction TB
+        OpenAI["OpenAI API<br/>GPT-4.1-mini"]
+        Fallback["Rule-based Local<br/>Scoring Engine"]
+    end
+
+    subgraph Supabase["SUPABASE (Backend-as-a-Service)"]
+        direction TB
+        Auth["Supabase Auth<br/>email/password · OTP · JWT"]
+        DB[("PostgreSQL + RLS<br/>profiles · cv_profiles · simulations ·<br/>submissions · interview_sessions · referrals · certificates")]
+        Storage["Supabase Storage<br/>CV PDF · chứng chỉ"]
+    end
+
+    EmailProvider["Hộp thư người dùng<br/>(mã OTP xác thực)"]
+
+    UI -- "1 . supabase-js<br/>(RLS = ranh giới bảo mật)" --> Auth
+    UI -- "CRUD trực tiếp qua RLS" --> DB
+    UI -- "upload/download file" --> Storage
+    UI -- "2 . HTTPS REST/JSON" --> F1
+    UI -- "2 . HTTPS REST/JSON" --> F2
+
+    F1 --> Shared
+    F2 --> Shared
+    Shared -- "3 . verify JWT + ghi kết quả" --> DB
+
+    F1 -- "nếu có OPENAI_API_KEY" --> OpenAI
+    F2 -- "nếu có OPENAI_API_KEY" --> OpenAI
+    F1 -. "fallback khi lỗi/hết hạn/không có key" .-> Fallback
+    F2 -. "fallback khi lỗi/hết hạn/không có key" .-> Fallback
+
+    Auth -- "gửi mã OTP" --> EmailProvider
+    EmailProvider -. "người dùng nhập mã" .-> UI
+
+    Static -.-> UI
+```
+
+Chi tiết các thành phần trong kiến trúc hệ thống
+
+Client và Supabase (giao tiếp trực tiếp qua supabase-js, HTTPS)
+
+Đối với các nghiệp vụ CRUD thông thường — đăng ký/đăng nhập, tạo và chỉnh sửa
+CV, tạo bài mô phỏng/đề phỏng vấn phía doanh nghiệp, xem danh sách ứng viên,
+lưu kết quả trắc nghiệm nghề nghiệp, ghi nhận Referral — Client gọi thẳng đến
+Supabase thông qua thư viện supabase-js, không đi qua một Backend Server
+trung gian do NAVIX tự viết. Ranh giới bảo mật trong mô hình này không nằm ở
+logic ứng dụng, mà nằm ở chính sách Row Level Security được định nghĩa tại
+tầng PostgreSQL: mỗi bảng dữ liệu có policy quy định rõ một người dùng được
+đọc/ghi những dòng dữ liệu nào (ví dụ: sinh viên chỉ thấy CV của chính mình;
+doanh nghiệp chỉ thấy ứng viên đã nộp bài vào đúng đề của doanh nghiệp đó).
+Cách tiếp cận này loại bỏ nhu cầu viết và bảo trì hàng loạt API CRUD lặp lại,
+đồng thời vẫn đảm bảo an toàn dữ liệu vì Postgres — không phải Client — là
+nơi ra quyết định cuối cùng về quyền truy cập.
+
+Client và Serverless Functions (HTTPS/JSON REST API)
+
+Đối với nghiệp vụ chấm điểm AI (bài mô phỏng, câu trả lời phỏng vấn, gợi ý
+STAR, lộ trình cá nhân hóa), Client gửi yêu cầu POST dạng JSON đến các
+Serverless Function tương ứng (/api/score-simulation, /api/navix-ai). Việc
+này bắt buộc phải qua một lớp Backend vì hai lý do: (1) khóa API của OpenAI
+phải được giữ bí mật ở phía server, không thể lộ ra Client; (2) kết quả chấm
+điểm sau khi tính toán cần được xác thực gắn với đúng người dùng (thông qua
+JWT gửi kèm trong header Authorization) trước khi ghi vào cơ sở dữ liệu, thay
+vì tin tưởng một studentId do Client tự gửi lên.
+
+Serverless Functions và OpenAI API / Rule-based Local Scoring Engine
+
+Khi nhận được yêu cầu chấm điểm, Serverless Function trước tiên kiểm tra biến
+môi trường OPENAI_API_KEY. Nếu có cấu hình, function gọi đến OpenAI API
+(model GPT-4.1-mini, có thể cấu hình) kèm system prompt và ngữ cảnh bài làm,
+yêu cầu trả về JSON có cấu trúc (điểm số, tiêu chí, điểm mạnh/điểm cần cải
+thiện, đáp án tham khảo). Lời gọi có giới hạn thời gian chờ (timeout) để
+tránh function bị treo. Nếu không có API key, lời gọi AI thất bại, hoặc phản
+hồi không hợp lệ, hệ thống tự động chuyển sang Rule-based Local Scoring
+Engine — một bộ quy tắc chấm điểm dựa trên chuẩn hóa văn bản tiếng Việt
+(loại bỏ dấu), trích xuất và đối chiếu từ khóa với đề bài, kết hợp thang điểm
+rubric 4 tiêu chí (tổng 100 điểm) — để đảm bảo người dùng luôn nhận được kết
+quả, không bao giờ gặp lỗi "hệ thống chấm điểm không khả dụng".
+
+Serverless Functions và Supabase (service-role, ghi dữ liệu đã xác thực)
+
+Sau khi có kết quả chấm điểm (từ AI hoặc từ engine nội bộ), Serverless
+Function xác minh JWT của người dùng gửi kèm request bằng một Supabase client
+khởi tạo với service_role key (khóa bí mật, chỉ tồn tại phía server, không
+bao giờ gửi ra Client). Sau khi xác minh thành công danh tính, function ghi
+bản ghi kết quả (bài nộp mô phỏng, câu trả lời phỏng vấn) vào PostgreSQL gắn
+với đúng student_id đã xác thực — bỏ qua Row Level Security một cách có kiểm
+soát vì đây là thao tác ghi hộ người dùng đã được xác thực, không phải thao
+tác trực tiếp từ Client.
+
+Supabase Auth và luồng xác thực OTP
+
+Khi người dùng đăng ký, Supabase Auth tạo tài khoản ở trạng thái chưa xác
+thực và tự động gửi email chứa mã OTP 6 số. Client hiển thị modal nhập mã;
+sau khi người dùng nhập đúng mã, Client gọi verifyOtp để xác nhận, Supabase
+Auth kích hoạt tài khoản và trả về JWT — người dùng được đăng nhập ngay mà
+không cần thao tác đăng nhập lại. Toàn bộ vòng đời phiên đăng nhập (lưu
+token, tự làm mới token, khôi phục phiên khi tải lại trang) do supabase-js
+quản lý phía Client.
+
+
+2.2.2. Thiết kế cơ sở dữ liệu (ERD)
+
+NAVIX sử dụng hệ quản trị cơ sở dữ liệu quan hệ PostgreSQL (thông qua
+Supabase) làm cơ sở lưu trữ dữ liệu cốt lõi nhằm đảm bảo tính nhất quán
+(ACID), tính toàn vẹn dữ liệu và hỗ trợ tốt các truy vấn quan hệ phức tạp
+giữa người dùng, bài nộp và lượt giới thiệu. Mỗi người dùng (sinh viên hoặc
+doanh nghiệp) có đúng một bản ghi profiles gắn với tài khoản xác thực trong
+auth.users của Supabase; các trường đặc thù theo vai trò được tách riêng
+sang student_details/business_details để không làm phình bảng profiles và
+không lẫn dữ liệu giữa hai vai trò. Toàn bộ khóa ngoại tham chiếu đến
+profiles đều thiết lập on delete cascade, đảm bảo khi một tài khoản bị xóa,
+toàn bộ dữ liệu liên quan (CV, bài nộp, phiên phỏng vấn, chứng chỉ...) được
+dọn dẹp theo mà không để lại dữ liệu mồ côi.
+
+Sơ đồ quan hệ thực thể (ERD):
+
+```mermaid
+erDiagram
+    PROFILES ||--o| STUDENT_DETAILS : "1-1 (role = student)"
+    PROFILES ||--o| BUSINESS_DETAILS : "1-1 (role = business)"
+    PROFILES ||--o| CV_PROFILES : "1-1 (student)"
+    PROFILES ||--o{ CAREER_TEST_RESULTS : "nộp (student)"
+    PROFILES ||--o{ SIMULATIONS : "tạo (business)"
+    PROFILES ||--o{ SIMULATION_SUBMISSIONS : "nộp bài (student)"
+    PROFILES ||--o{ INTERVIEW_TEMPLATES : "tạo (business)"
+    PROFILES ||--o{ INTERVIEW_SESSIONS : "bắt đầu (student)"
+    PROFILES ||--o{ REFERRALS : "giới thiệu (student)"
+    PROFILES ||--o{ CERTIFICATES : "nhận (student)"
+    SIMULATIONS ||--o{ SIMULATION_SUBMISSIONS : "nhận bài nộp"
+    INTERVIEW_TEMPLATES ||--o{ INTERVIEW_SESSIONS : "được dùng bởi"
+    INTERVIEW_SESSIONS ||--o{ INTERVIEW_ANSWERS : "chứa câu trả lời"
+
+    PROFILES {
+        uuid id PK "= auth.users.id"
+        text role "student | business"
+        text email UK
+        text phone
+        timestamptz created_at
+    }
+    STUDENT_DETAILS {
+        uuid profile_id PK_FK
+        text full_name
+        date dob
+        text gender
+        text university
+        text major
+        text gpa
+    }
+    BUSINESS_DETAILS {
+        uuid profile_id PK_FK
+        text company_name
+        text industry
+        text rep_name
+        text website
+        text tax_code
+    }
+    CV_PROFILES {
+        uuid student_id PK_FK
+        text full_name
+        text summary
+        text experience
+        text projects
+        text_array skills
+        timestamptz exported_at
+        timestamptz updated_at
+    }
+    CAREER_TEST_RESULTS {
+        uuid id PK
+        uuid student_id FK
+        jsonb riasec_scores
+        text_array top_categories
+        timestamptz completed_at
+    }
+    SIMULATIONS {
+        uuid id PK
+        uuid business_id FK
+        text title
+        text category
+        text status "draft|published|closed"
+        date deadline
+        timestamptz created_at
+    }
+    SIMULATION_SUBMISSIONS {
+        uuid id PK
+        uuid simulation_id FK
+        uuid student_id FK
+        text answer_text
+        int score
+        jsonb criteria
+        text source "ai|local"
+        timestamptz submitted_at
+    }
+    INTERVIEW_TEMPLATES {
+        uuid id PK
+        uuid business_id FK "nullable = generic"
+        text domain
+        jsonb rounds
+        text status
+        timestamptz created_at
+    }
+    INTERVIEW_SESSIONS {
+        uuid id PK
+        uuid student_id FK
+        uuid template_id FK "nullable"
+        text domain
+        timestamptz started_at
+        timestamptz completed_at
+    }
+    INTERVIEW_ANSWERS {
+        uuid id PK
+        uuid session_id FK
+        int question_index
+        text answer_text
+        int score
+        timestamptz created_at
+    }
+    REFERRALS {
+        uuid id PK
+        uuid referrer_id FK
+        text referred_email
+        text status "pending|registered"
+        timestamptz created_at
+    }
+    CERTIFICATES {
+        uuid id PK
+        uuid student_id FK
+        text title
+        int score
+        timestamptz issued_at
+    }
+```
+
+Để đảm bảo hệ thống có khả năng mở rộng và duy trì hiệu năng khi phục vụ số
+lượng lớn người dùng, cơ sở dữ liệu được thiết kế với các giải pháp tối ưu
+hóa truy vấn và quản lý dữ liệu như sau:
+
+Đánh chỉ mục (Indexes):
+
+Hệ thống sử dụng chỉ mục duy nhất (Unique Index) trên profiles(email) — lớp
+bảo vệ bổ sung bên cạnh ràng buộc duy nhất mà Supabase Auth đã áp dụng trên
+auth.users(email), tránh trường hợp bản sao email trong bảng profiles bị
+trùng lặp một cách âm thầm. Chỉ mục B-Tree được xây dựng trên toàn bộ khóa
+ngoại tham chiếu đến profiles và các bảng cha liên quan — ví dụ
+career_test_results(student_id), simulations(business_id),
+simulation_submissions(student_id, simulation_id),
+interview_sessions(student_id), interview_answers(session_id),
+referrals(referrer_id), certificates(student_id) — nhằm tăng tốc các truy
+vấn JOIN và tra cứu theo chủ sở hữu, vốn xuất hiện trong hầu hết mọi màn hình
+của hệ thống (ví dụ: lấy toàn bộ bài nộp của một đề mô phỏng, lấy toàn bộ
+chứng chỉ của một sinh viên).
+
+Sử dụng kiểu dữ liệu JSONB trong PostgreSQL:
+
+Đối với dữ liệu có cấu trúc linh hoạt và có thể mở rộng thêm thuộc tính theo
+thời gian, hệ thống sử dụng kiểu JSONB thay vì tách thành nhiều bảng con cứng
+nhắc. Ba trường hợp đang áp dụng: career_test_results.riasec_scores (điểm số
+6 nhóm tính cách RIASEC), simulation_submissions.criteria (mảng tiêu chí
+chấm điểm cùng điểm số/nhận xét cho từng tiêu chí trong rubric), và
+interview_templates.rounds (cấu trúc các vòng phỏng vấn do doanh nghiệp tự
+định nghĩa, số vòng và câu hỏi mỗi vòng có thể khác nhau tùy doanh nghiệp).
+Cả ba trường đều được lập chỉ mục GIN (Generalized Inverted Index), giúp các
+truy vấn lọc/tìm kiếm bên trong nội dung JSON (ví dụ: lọc bài nộp theo một
+tiêu chí đạt điểm thấp) không phải quét tuần tự toàn bảng.
+
+Phân vùng bảng (Table Partitioning) — định hướng mở rộng:
+
+Các bảng phát sinh liên tục theo hành vi người dùng — simulation_submissions
+và interview_answers — có tốc độ tăng trưởng tỉ lệ thuận với số lượt sử dụng,
+tương tự bảng submissions/roadmap_chats trong các hệ thống cùng loại. Ở quy
+mô hiện tại (giai đoạn MVP, chưa có dữ liệu người dùng thật), hệ thống chưa
+áp dụng phân vùng bảng (Partition by Range theo submitted_at/created_at) vì
+chi phí vận hành đi kèm (phải chủ động tạo trước các phân vùng theo thời
+gian, ví dụ theo tháng) chưa tương xứng với lượng dữ liệu thực tế. Đây được
+xác định là hạng mục tối ưu ưu tiên khi hệ thống bước vào giai đoạn tăng
+trưởng — kích hoạt phân vùng theo thời gian cho hai bảng trên sẽ giúp giảm
+khối lượng dữ liệu cần quét mỗi truy vấn và đơn giản hóa việc lưu trữ/dọn dẹp
+dữ liệu cũ mà không ảnh hưởng đến các bảng còn lại của hệ thống.
+
+
+2.3. Hạ tầng công nghệ
+
+2.3.1. Công nghệ sử dụng (Tech Stack)
+
+Frontend:
+- ReactJS 19 + TypeScript: Xây dựng giao diện NAVIX dạng Single Page
+  Application, toàn bộ luồng Sinh viên (Career Test, CV Builder, luyện phỏng
+  vấn, mô phỏng việc làm, lộ trình AI, referral, chứng chỉ) và luồng Doanh
+  nghiệp (quản lý đề mô phỏng/phỏng vấn, ứng viên tiềm năng).
+- Vite 7: Công cụ build và dev server, hỗ trợ Hot Module Replacement.
+- CSS thuần + CSS variables: Giao diện responsive trên máy tính và thiết bị
+  di động, không phụ thuộc framework UI ngoài.
+- lucide-react: Bộ icon dùng xuyên suốt giao diện.
+
+Backend:
+- Node.js (Vercel Serverless Functions): Xử lý các API cần logic tùy biến và
+  khóa bí mật — /api/navix-ai (roadmap chat, gợi ý STAR, đánh giá phỏng vấn)
+  và /api/score-simulation (chấm bài mô phỏng việc làm). Không dùng framework
+  server thường trực (Express/NestJS...) vì mô hình serverless của Vercel tự
+  quản lý vòng đời request/response.
+
+Database:
+- PostgreSQL (qua Supabase): Lưu trữ hồ sơ người dùng, doanh nghiệp, kết quả
+  Career Test (RIASEC), CV, bài mô phỏng và bài nộp, phiên phỏng vấn và câu
+  trả lời, dữ liệu Referral, chứng chỉ. Áp dụng Row Level Security cho từng
+  bảng để ranh giới phân quyền được thực thi ngay tại tầng dữ liệu.
+
+AI & Algorithms:
+- OpenAI API (GPT-4.1-mini, cấu hình qua biến môi trường): Phân tích và chấm
+  điểm bài mô phỏng, đánh giá câu trả lời phỏng vấn, gợi ý lộ trình cá nhân
+  hóa khi hệ thống được cấp API key.
+- Rule-based Local Scoring Engine (tự xây dựng): Cơ chế chấm điểm/phản hồi dự
+  phòng không phụ thuộc dịch vụ AI ngoài — chuẩn hóa văn bản tiếng Việt, trích
+  xuất từ khóa, đối chiếu rubric 4 tiêu chí/100 điểm.
+- Holland RIASEC: Mô hình trắc nghiệm khám phá sở thích và xu hướng nghề
+  nghiệp, làm nền tảng cho tính năng Khám phá bản thân và Job Map.
+- Rule-based Matching: Đối chiếu kết quả trắc nghiệm và từ khóa CV/JD với yêu
+  cầu của từng hướng nghề (ví dụ tính năng phân tích ATS CV-JD).
+
+Authentication & Security:
+- Supabase Auth: Đăng ký/đăng nhập bằng email và mật khẩu, xác thực email qua
+  mã OTP 6 số, cấp/làm mới JWT.
+- JWT (access token do Supabase phát hành): Xác thực phiên người dùng ở cả
+  phía Client (supabase-js) lẫn phía Serverless Function (xác minh trước khi
+  ghi dữ liệu gắn với người dùng).
+- Row Level Security (PostgreSQL): Phân quyền truy cập dữ liệu theo vai trò
+  (sinh viên/doanh nghiệp) và theo quan hệ sở hữu dữ liệu, thực thi tại tầng
+  cơ sở dữ liệu.
+
+File Storage:
+- Supabase Storage: Lưu trữ CV xuất PDF, chứng chỉ hoàn thành hành trình và
+  các tài liệu tải lên khác.
+
+Deployment & Version Control:
+- Vercel: Triển khai đồng thời Frontend (build tĩnh) và Backend (Serverless
+  Functions) trên cùng một nền tảng, tự động deploy khi có thay đổi trên
+  nhánh chính.
+- Git & GitHub: Quản lý mã nguồn và lịch sử phiên bản.
+
+
+2.3.2. Quy trình triển khai – Deployment & DevOps
+
+2.3.2.1. Các phương án kiến trúc và công nghệ Backend (Backend Technology & Architecture Options)
+
+a, Các mô hình kiến trúc Backend đã cân nhắc
+
+Trước khi chốt kiến trúc, nhóm đã cân nhắc ba mô hình phổ biến, mỗi mô hình
+phù hợp với một giai đoạn phát triển khác nhau của dự án:
+
+Kiến trúc nguyên khối (Monolithic Architecture): Toàn bộ nghiệp vụ (xác
+thực, Referral, Career Test, lộ trình học tập, mô phỏng phỏng vấn...) nằm
+trong một ứng dụng Backend duy nhất, vận hành trên một máy chủ/container.
+Ưu điểm là triển khai và giám sát đơn giản, phù hợp giai đoạn MVP; nhược
+điểm là khi tải tăng ở một chức năng (đặc biệt các tác vụ AI), toàn hệ thống
+có thể bị ảnh hưởng do dùng chung tài nguyên.
+
+Kiến trúc vi dịch vụ (Microservices Architecture): Tách hệ thống thành nhiều
+dịch vụ độc lập (xác thực, Referral, AI, thanh toán...) giao tiếp qua REST
+API hoặc Message Broker, cho phép mở rộng riêng từng dịch vụ. Đánh đổi là chi
+phí hạ tầng, vận hành và độ phức tạp triển khai cao hơn hẳn — không phù hợp
+với quy mô và nguồn lực của giai đoạn MVP hiện tại.
+
+Kiến trúc Serverless (Function-as-a-Service): Mỗi chức năng được triển khai
+dưới dạng Cloud Function độc lập, chỉ tính phí khi có request và tự động mở
+rộng theo lưu lượng. Hạn chế thường gặp là giới hạn thời gian thực thi và độ
+trễ Cold Start.
+
+Lựa chọn thực tế của NAVIX: Hệ thống chọn kiến trúc Serverless làm nền tảng,
+nhưng thu hẹp phạm vi của lớp Backend hơn nữa bằng cách kết hợp với mô hình
+Backend-as-a-Service (BaaS). Cụ thể, phần lớn nghiệp vụ CRUD (xác thực, hồ
+sơ, CV, đề mô phỏng, Referral...) không cần một Serverless Function riêng —
+Client gọi thẳng đến Supabase và để Row Level Security đảm nhiệm việc phân
+quyền. Serverless Function (triển khai trên Vercel) chỉ còn được dùng cho
+đúng một nhóm nghiệp vụ: gọi AI chấm điểm/tư vấn, nơi bắt buộc phải có một
+lớp server để giữ bí mật API key và xác thực quyền ghi dữ liệu. Cách thu hẹp
+này giữ được toàn bộ ưu điểm của Serverless (không quản lý hạ tầng, tự động
+scale, chỉ trả phí khi dùng) trong khi giảm thiểu số lượng function cần viết
+và bảo trì — phù hợp với giai đoạn MVP, và vẫn để ngỏ khả năng tách dần một
+số nghiệp vụ sang vi dịch vụ riêng (ví dụ một dịch vụ AI xử lý nặng hơn) khi
+hệ thống bước vào giai đoạn mở rộng.
+
+b, So sánh và lựa chọn công nghệ Backend
+
+Ba lựa chọn công nghệ được cân nhắc cho lớp Serverless Function:
+
+Python (FastAPI/Django): Phù hợp khi cần tích hợp sâu các thư viện Machine
+Learning hoặc tự huấn luyện mô hình. NAVIX không chạy mô hình AI cục bộ (chỉ
+gọi OpenAI API qua HTTP), nên lợi thế này chưa thực sự cần thiết ở giai đoạn
+hiện tại.
+
+Node.js (dùng trực tiếp, không qua Express/NestJS): Được lựa chọn cho NAVIX.
+Lý do: (1) cùng ngôn ngữ TypeScript/JavaScript với Frontend, giảm chi phí
+chuyển ngữ cảnh giữa hai lớp; (2) mô hình I/O bất đồng bộ, không chặn luồng
+của Node.js phù hợp tự nhiên với đặc thù của các Serverless Function trong
+hệ thống — phần lớn thời gian xử lý là chờ phản hồi mạng từ OpenAI API hoặc
+Supabase, không phải tính toán nặng CPU; (3) được Vercel hỗ trợ như runtime
+mặc định, không cần cấu hình thêm. Framework như Express/NestJS chưa được
+dùng vì Vercel tự quản lý routing/lifecycle của từng function — thêm
+framework ở quy mô 2 endpoint hiện tại sẽ là phụ thuộc không cần thiết.
+
+Go (Golang): Phù hợp cho API Gateway hoặc dịch vụ xác thực cần xử lý lượng
+lớn request đồng thời với độ trễ khởi động cực thấp. Ở quy mô MVP, thời gian
+khởi động của Node.js trên Vercel là đủ nhanh; Go được ghi nhận là lựa chọn
+đáng cân nhắc nếu trong tương lai NAVIX tách phần xác thực/API Gateway thành
+một dịch vụ riêng chịu tải cao.
+
+2.3.2.2. Hạ tầng Cloud đề xuất
+
+Khác với mô hình triển khai truyền thống trên AWS/GCP (tự cấu hình DNS, CDN,
+compute, database, cache riêng lẻ), NAVIX triển khai trên hai nền tảng quản
+lý (managed platform) nhằm giảm tối đa công sức vận hành hạ tầng ở giai đoạn
+MVP — mỗi nền tảng đảm nhiệm một nhóm hạ tầng tương đương với các dịch vụ AWS
+sau:
+
+DNS, CDN và Frontend Hosting: Vercel tự động quản lý DNS, phân phối nội dung
+tĩnh (HTML/CSS/JS/hình ảnh) qua CDN toàn cầu và cấp HTTPS/TLS miễn phí cho
+mỗi lần deploy — tương đương nhóm Route 53 + CloudFront + S3 Static Hosting
+trong mô hình AWS, nhưng không cần cấu hình thủ công.
+
+Backend Application: Thay vì đóng gói Docker và vận hành trên ECS/Fargate,
+các nghiệp vụ Backend của NAVIX chạy dưới dạng Vercel Serverless Functions —
+tự động scale theo request, scale về 0 khi không có lưu lượng (không phát
+sinh chi phí compute lúc rảnh).
+
+Database: Supabase cung cấp PostgreSQL được quản lý (tương đương Amazon RDS
+PostgreSQL) kèm sao lưu tự động. Ở giai đoạn MVP hệ thống dùng cấu hình mặc
+định của Supabase; cấu hình Multi-AZ/độ sẵn sàng cao hơn là hạng mục nâng cấp
+gói dịch vụ khi lưu lượng thực tế yêu cầu, không phải thay đổi kiến trúc.
+
+Caching: Hệ thống hiện chưa triển khai một tầng cache riêng (kiểu Amazon
+ElastiCache Redis). Ở quy mô MVP, lưu lượng truy vấn Supabase Postgres (đã
+có chỉ mục — xem mục 2.2.2) là đủ thấp để chưa cần thêm tầng cache. Đây được
+xác định là hạng mục bổ sung khi hệ thống có lưu lượng thực tế lớn, đặc biệt
+cho các dữ liệu ít thay đổi như danh sách đề mô phỏng đang published.
+
+2.3.2.3. Giải pháp bảo mật hệ thống
+
+NAVIX được thiết kế theo nguyên tắc Security by Design, tận dụng các cơ chế
+bảo mật đã được kiểm chứng của Supabase thay vì tự xây dựng lại từ đầu.
+
+Xác thực người dùng: Hệ thống dùng JWT (access token, tự động làm mới bằng
+refresh token) do Supabase Auth phát hành. Mật khẩu người dùng không bao giờ
+được NAVIX lưu trữ hay xử lý dưới dạng bản rõ ở bất kỳ đâu trong hệ thống —
+toàn bộ việc băm và lưu trữ mật khẩu được Supabase Auth đảm nhiệm.
+
+Phân quyền truy cập: NAVIX áp dụng mô hình phân quyền theo vai trò với hai
+vai trò hiện có là Student và Business (Recruiter), được lưu tại
+profiles.role và dùng làm điều kiện trong toàn bộ policy Row Level Security.
+Vai trò Administrator cho việc vận hành hệ thống (duyệt nội dung, xử lý báo
+cáo vi phạm...) chưa được triển khai ở giai đoạn MVP và được xác định là
+hạng mục bổ sung khi cần một lớp quản trị viên riêng.
+
+Bảo vệ dữ liệu: Toàn bộ kết nối Client–Vercel và Client–Supabase đều bắt buộc
+qua HTTPS/TLS. Thay vì kiểm tra quyền truy cập ở tầng ứng dụng, ranh giới bảo
+vệ dữ liệu chính của NAVIX nằm ở Row Level Security tại tầng PostgreSQL (xem
+mục 2.2.1) — mỗi truy vấn, kể cả truy vấn trực tiếp từ Client, đều bị Postgres
+lọc lại theo policy tương ứng. Các tệp tin trên Supabase Storage (CV, chứng
+chỉ) được lưu ở bucket riêng tư và truy cập qua signed URL có thời hạn, theo
+đúng cơ chế Private Object + Presigned URL mà Supabase Storage cung cấp sẵn.
+Sao lưu cơ sở dữ liệu được Supabase thực hiện tự động theo gói dịch vụ đang
+sử dụng.
+
+Bảo đảm an toàn thông tin trong quá trình vận hành: Các Serverless Function
+hiện đã áp dụng giới hạn độ dài dữ liệu đầu vào và thời gian chờ (timeout)
+khi gọi OpenAI API, nhằm tránh một request bất thường làm treo function hoặc
+phát sinh chi phí gọi AI ngoài kiểm soát. Vì Client thao tác dữ liệu chủ yếu
+qua supabase-js (câu lệnh được tham số hóa) thay vì SQL tự ghép chuỗi, và
+ReactJS mặc định escape nội dung hiển thị, rủi ro SQL Injection và XSS ở các
+điểm này được giảm thiểu theo thiết kế. Rate Limiting theo địa chỉ IP/người
+dùng và Audit Log cho các thao tác quan trọng hiện chưa được triển khai —
+đây là hai hạng mục bảo mật vận hành được ưu tiên bổ sung trước khi hệ thống
+mở rộng ra ngoài phạm vi MVP.
+
+Nhờ tận dụng các cơ chế xác thực, phân quyền và mã hóa dữ liệu sẵn có của nền
+tảng Supabase, kết hợp với các giới hạn đầu vào tự xây dựng ở lớp Serverless
+Function, NAVIX đạt được mức độ bảo vệ dữ liệu người dùng phù hợp với giai
+đoạn MVP mà không phải tự vận hành toàn bộ hạ tầng bảo mật từ đầu.
+
+
+2.4. Quản lý chất lượng và Bảo mật
+
+Mục 2.3.2.3 đã trình bày các nguyên tắc bảo mật gắn với lựa chọn hạ tầng.
+Mục này đi sâu vào từng cơ chế cụ thể đang thực sự vận hành trong hệ thống
+NAVIX, đồng thời nêu rõ những hạng mục nền tảng (Supabase/Vercel) đã cung cấp
+sẵn, những hạng mục do NAVIX tự xây dựng, và những hạng mục còn là định
+hướng mở rộng — không mô tả các cơ chế mà hệ thống hiện chưa triển khai.
+
+2.4.1. Xác thực người dùng (Authentication)
+
+Xác thực bằng JWT (JSON Web Token):
+
+Hệ thống dùng cặp Access Token / Refresh Token do Supabase Auth phát hành.
+Access Token (JWT) có thời hạn ngắn (mặc định 1 giờ, có thể cấu hình trong
+Supabase), dùng để xác thực mọi request — cả các truy vấn Client gọi thẳng
+đến Supabase (kèm tự động bởi supabase-js) lẫn các request gửi đến Serverless
+Function (đính kèm thủ công trong header Authorization: Bearer <token>, được
+function xác minh lại bằng Supabase client trước khi ghi dữ liệu — xem mục
+2.2.1). Refresh Token có thời hạn dài hơn, được supabase-js tự động dùng để
+làm mới Access Token và khôi phục phiên đăng nhập khi người dùng tải lại
+trang.
+
+Về nơi lưu trữ token: ở cấu hình mặc định hiện tại, supabase-js lưu token
+trong localStorage của trình duyệt (không phải Cookie HttpOnly/Secure/
+SameSite=Strict). Đây là điểm cần lưu ý về bảo mật: cách lưu này thuận tiện
+cho một SPA gọi thẳng đến Supabase, nhưng chống XSS kém hơn so với cookie
+HttpOnly. Chuyển sang lưu session bằng cookie HttpOnly (thông qua bộ
+@supabase/ssr) là hạng mục nâng cấp được khuyến nghị nếu NAVIX phát triển
+thêm phần render phía server.
+
+Mã hóa mật khẩu:
+
+NAVIX không tự lưu trữ hay xử lý mật khẩu người dùng ở bất kỳ đâu trong hệ
+thống — không có trường password/password_hash trong bất kỳ bảng nào thuộc
+schema của NAVIX (xem mục 2.2.2). Toàn bộ việc tiếp nhận, băm và lưu trữ mật
+khẩu được ủy quyền hoàn toàn cho Supabase Auth, sử dụng cơ chế băm mật khẩu
+tiêu chuẩn ngành theo tài liệu chính thức của Supabase. Vì mật khẩu không đi
+qua tầng ứng dụng của NAVIX ngoài lần nhập ban đầu (được gửi trực tiếp qua
+kết nối HTTPS đến Supabase Auth), rủi ro rò rỉ mật khẩu do lỗi tự viết code
+xử lý mật khẩu được loại bỏ theo thiết kế.
+
+Đăng nhập bằng OAuth 2.0:
+
+Supabase Auth hỗ trợ sẵn đăng nhập qua Google, Facebook và nhiều nhà cung cấp
+OAuth 2.0 khác ở tầng nền tảng. Ở giai đoạn MVP hiện tại, NAVIX mới triển
+khai luồng đăng ký/đăng nhập bằng Email + Mật khẩu kèm xác thực OTP (xem mục
+2.2.1); giao diện đăng nhập bằng Google/Facebook chưa được tích hợp. Đây là
+hạng mục có thể bổ sung thông qua cấu hình (bật provider tương ứng trong
+Supabase và thêm nút đăng nhập ở Client), không đòi hỏi thay đổi kiến trúc
+xác thực đang có.
+
+2.4.2. Phân quyền truy cập (Authorization – RBAC)
+
+Hệ thống áp dụng mô hình phân quyền theo vai trò, nhưng khác với mô hình
+Middleware kiểm tra vai trò phía Backend truyền thống, ranh giới phân quyền
+chính của NAVIX nằm ở chính sách Row Level Security tại tầng PostgreSQL (xem
+mục 2.2.1) — mỗi bảng dữ liệu tự quyết định một vai trò được đọc/ghi những
+dòng nào, không phụ thuộc vào việc request có đi qua một Backend Server hay
+không. Vai trò của người dùng được lưu tại profiles.role và là điều kiện lặp
+lại trong phần lớn các policy RLS.
+
+Hai vai trò đang được triển khai đầy đủ:
+
+  Vai trò              Phạm vi truy cập và quyền hạn
+  --------------------------------------------------------------------------
+  Sinh viên (Student)   Làm bài trắc nghiệm RIASEC, xây dựng CV, nộp bài mô
+                        phỏng, luyện phỏng vấn, xem kết quả/lộ trình/chứng
+                        chỉ của chính mình, sử dụng chức năng giới thiệu bạn
+                        bè. Không truy cập được dữ liệu của sinh viên khác.
+
+  Doanh nghiệp          Tạo và quản lý đề mô phỏng/đề phỏng vấn của chính
+  (Business)            doanh nghiệp mình, xem danh sách và kết quả của
+                        những ứng viên đã nộp bài vào đúng đề của doanh
+                        nghiệp đó. Không truy cập được đề hay ứng viên của
+                        doanh nghiệp khác.
+
+Hai vai trò được ghi nhận là định hướng mở rộng, chưa triển khai ở giai đoạn
+MVP:
+
+  Vai trò              Phạm vi dự kiến
+  --------------------------------------------------------------------------
+  Mentor                Theo dõi bài làm của nhóm sinh viên phụ trách, bổ
+                        sung nhận xét bên cạnh kết quả AI. Cần bổ sung quan
+                        hệ "mentor phụ trách sinh viên nào" vào schema và
+                        policy RLS tương ứng trước khi triển khai.
+
+  Quản trị viên (Admin)  Quản lý tài khoản, cấu hình hệ thống, giám sát toàn
+                        bộ nền tảng. Ở giai đoạn hiện tại, các thao tác quản
+                        trị (nếu cần) được thực hiện trực tiếp qua Supabase
+                        Dashboard bởi đội ngũ vận hành, chưa có giao diện
+                        Admin riêng trong ứng dụng.
+
+2.4.3. Bảo vệ dữ liệu (Data Protection)
+
+Mã hóa dữ liệu trên đường truyền:
+
+Mọi kết nối Client–Vercel (Frontend, Serverless Function) và Client–Supabase
+đều bắt buộc qua HTTPS/TLS, được cả hai nền tảng tự động thực thi cho mọi
+domain (kể cả domain mặc định *.vercel.app và *.supabase.co) — NAVIX không
+cần tự cấu hình chứng chỉ TLS. Vercel áp dụng HTTP Strict Transport Security
+theo mặc định của nền tảng cho các deployment production.
+
+Mã hóa dữ liệu lưu trữ:
+
+Dữ liệu trong PostgreSQL và các tệp tin trong Supabase Storage được mã hóa
+tại nơi lưu trữ (encryption at rest) theo hạ tầng và cam kết bảo mật do
+Supabase công bố, kế thừa từ hạ tầng cloud bên dưới mà Supabase vận hành.
+NAVIX không tự quản lý khóa mã hóa hay hạ tầng lưu trữ vật lý — đây là phần
+trách nhiệm được ủy quyền cho nhà cung cấp nền tảng theo mô hình BaaS, tương
+tự cách một hệ thống dùng Amazon RDS/S3 kế thừa mã hóa AES-256 từ AWS KMS mà
+không tự triển khai lại cơ chế mã hóa.
+
+Ẩn danh dữ liệu nhạy cảm:
+
+Hệ thống hiện chưa có quy trình ẩn danh hóa dữ liệu (anonymization) cho môi
+trường thử nghiệm hoặc nghiên cứu. Đây là hạng mục cần bổ sung trước khi bất
+kỳ tập dữ liệu người dùng thật nào được trích xuất phục vụ mục đích phân
+tích hoặc kiểm thử ngoài môi trường production.
+
+2.4.4. An toàn thông tin trong vận hành
+
+Phòng chống các lỗ hổng bảo mật phổ biến:
+
+NAVIX không có bất kỳ câu lệnh SQL nào được tự ghép chuỗi trong toàn bộ hệ
+thống: Client thao tác dữ liệu qua supabase-js (PostgREST, tham số hóa tự
+động theo thiết kế), còn hai Serverless Function chỉ gọi OpenAI API và
+Supabase client, không thực thi SQL thô — rủi ro SQL Injection được loại bỏ
+theo kiến trúc thay vì phải phòng chống bằng một lớp kiểm tra riêng.
+
+Về CSRF: các API của NAVIX xác thực bằng JWT gửi trong header Authorization,
+không dùng cookie được trình duyệt tự động đính kèm theo mỗi request — đây
+chính là kiến trúc token-in-header, giảm thiểu rủi ro CSRF theo thiết kế
+(khác với mô hình session-cookie truyền thống, nơi CSRF Token là bắt buộc).
+Hệ thống hiện chưa có CSRF Token bổ sung, và ở kiến trúc hiện tại là chưa cần
+thiết; điều này cần được đánh giá lại nếu NAVIX chuyển sang lưu session bằng
+cookie như đã nêu ở mục 2.4.1.
+
+Giới hạn tần suất truy cập (Rate Limiting):
+
+Hệ thống hiện chưa triển khai Rate Limiting (qua Redis hay giải pháp tương
+đương) cho các API đăng nhập, đăng ký hay các API sử dụng AI. Đây là hạng
+mục bảo mật vận hành được xác định ưu tiên bổ sung sớm — thiếu Rate Limiting
+khiến các endpoint dùng AI (/api/navix-ai, /api/score-simulation) có rủi ro
+bị gọi lặp lại quá mức, phát sinh chi phí OpenAI ngoài kiểm soát. Ở mức tối
+thiểu hiện tại, hệ thống đã giới hạn độ dài dữ liệu đầu vào và thời gian chờ
+tối đa cho mỗi lời gọi AI (xem mục 2.3.2.3) để giảm một phần rủi ro, nhưng
+đây không phải giải pháp thay thế cho Rate Limiting thực sự.
+
+Sao lưu và phục hồi dữ liệu:
+
+Cơ sở dữ liệu được sao lưu theo chính sách mặc định của gói dịch vụ Supabase
+đang sử dụng, không do NAVIX tự cấu hình lịch sao lưu. Việc nâng cấp lên gói
+dịch vụ hỗ trợ Point-in-Time Recovery và tần suất sao lưu dài hơn là hạng mục
+cần cân nhắc khi hệ thống chính thức vận hành với dữ liệu người dùng thật.
+
+Nhờ kế thừa các cơ chế xác thực, mã hóa và sao lưu đã được kiểm chứng của
+Supabase, kết hợp với kiến trúc token-in-header giúp giảm một số rủi ro theo
+thiết kế, NAVIX đạt được nền tảng bảo mật phù hợp cho giai đoạn MVP với chi
+phí tự xây dựng thấp. Rate Limiting, Audit Log và vai trò Quản trị viên là
+ba hạng mục bảo mật/vận hành được xác định rõ là chưa triển khai và cần ưu
+tiên bổ sung trước khi mở rộng ra ngoài phạm vi MVP.
